@@ -1,0 +1,30 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# 工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 本地环境变量（含凭据，禁止入库，宪法第九条）
+.env
+.env.*
+
+# 容器运行时数据卷（由 docker compose 生成，禁止入库）
+volumes/
+neo4j/
+redis/
+
+# Elasticsearch 插件目录中的第三方二进制
+es_ik_plugins/*.zip
+es_ik_plugins/**/*.jar

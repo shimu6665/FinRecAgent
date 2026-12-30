@@ -1,0 +1,614 @@
+openapi: 3.1.0
+info:
+  title: bank-recommend 客户画像与审计留痕 API
+  version: 1.0.0
+  description: |
+    对应规格 specs/001-customer-profile-audit/spec.md 的 FR-001～FR-038。
+    所有接口均先写审计再返回：审计写入失败时整体失败并返回 503 AUDIT_UNAVAILABLE（含 GET）。
+    角色通过 JWT 的 roles claim 校验，头字段不可自述身份。
+servers:
+  - url: http://localhost:8000
+security:
+  - bearerAuth: []
+tags:
+  - name: customers
+    description: 客户画像录入、更正与查询（profile_writer / auditor）
+  - name: audit
+    description: 工具调用、模型输出、人工复核的只追加登记（service / reviewer）
+  - name: replay
+    description: 决策链路回放（auditor）
+  - name: risk-mappings
+    description: 风险等级映射版本管理（risk_admin）
+paths:
+  /api/v1/customers:
+    post:
+      tags: [customers]
+      summary: 新建客户并生成首版画像
+      description: |
+        证件号与手机号仅以掩码与不可逆指纹入库；风险等级由问卷得分与当前生效映射版本计算，
+        请求体中携带 riskLevel 将被拒绝（FR-007）。重复建档返回 409 DUPLICATE_CUSTOMER。
+      operationId: createCustomer
+      x-required-roles: [profile_writer]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCustomerRequest'
+      responses:
+        '201':
+          description: 建档成功，返回画像对象
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '409':
+          $ref: '#/components/responses/DuplicateCustomer'
+        '422':
+          $ref: '#/components/responses/RiskLevelNotAccepted'
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /api/v1/customers/{customerId}/profile-versions:
+    post:
+      tags: [customers]
+      summary: 提交画像更正，生成新版本
+      description: |
+        生成新的图片版本并保留历史版本；并发更正时后到者返回 409 PROFILE_VERSION_CONFLICT。
+        changeReason 必填（FR-014）。
+      operationId: createProfileVersion
+      x-required-roles: [profile_writer]
+      parameters:
+        - $ref: '#/components/parameters/CustomerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProfileVersionRequest'
+      responses:
+        '201':
+          description: 更正成功，返回新版本画像
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '404':
+          $ref: '#/components/responses/CustomerNotFound'
+        '409':
+          $ref: '#/components/responses/ProfileVersionConflict'
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /api/v1/customers/{customerId}/profile:
+    get:
+      tags: [customers]
+      summary: 查询当前画像或指定版本
+      description: 返回允许产品风险等级集合；查询本身写入 profile_queried 审计记录（FR-016）。
+      operationId: getProfile
+      x-required-roles: [profile_writer, auditor]
+      parameters:
+        - $ref: '#/components/parameters/CustomerId'
+        - name: versionNo
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+          description: 省略时返回当前版本
+      responses:
+        '200':
+          description: 画像对象
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileResponse'
+        '404':
+          $ref: '#/components/responses/CustomerNotFound'
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /api/v1/customers/{customerId}/profile-versions/history:
+    get:
+      tags: [customers]
+      summary: 查询画像历史版本列表
+      operationId: listProfileVersions
+      x-required-roles: [profile_writer, auditor]
+      parameters:
+        - $ref: '#/components/parameters/CustomerId'
+      responses:
+        '200':
+          description: 版本列表，按 versionNo 倒序
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProfileVersionSummary'
+        '404':
+          $ref: '#/components/responses/CustomerNotFound'
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /api/v1/audit/tool-calls:
+    post:
+      tags: [audit]
+      summary: 登记一次工具调用
+      description: 入参与返回须同时提供摘要与脱敏全文；检出不脱敏内容时返回 422 SENSITIVE_LEAK_DETECTED。
+      operationId: recordToolCall
+      x-required-roles: [service]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToolCallRecord'
+      responses:
+        '201':
+          description: 登记成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditAck'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '422':
+          $ref: '#/components/responses/SensitiveLeak'
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /api/v1/audit/model-outputs:
+    post:
+      tags: [audit]
+      summary: 登记一次模型输出
+      description: 须带模型标识、供应商与 token 用量，便于追溯与供应商隔离核查（FR-018）。
+      operationId: recordModelOutput
+      x-required-roles: [service]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModelOutputRecord'
+      responses:
+        '201':
+          description: 登记成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditAck'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '422':
+          $ref: '#/components/responses/SensitiveLeak'
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /api/v1/audit/reviews:
+    post:
+      tags: [audit]
+      summary: 登记一次人工复核动作
+      description: 复核人取自认证身份，不接受请求体自述（FR-036）。
+      operationId: recordReview
+      x-required-roles: [reviewer]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewRecord'
+      responses:
+        '201':
+          description: 登记成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditAck'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /api/v1/audit/replay:
+    get:
+      tags: [replay]
+      summary: 回放决策链路
+      description: |
+        三选一：customerId、recommendationId、或 from+to 时间范围（FR-025～FR-027）。
+        结果按 occurredAt 正序，含 sourceLayer（online/archive）与 totalCount。
+        查询自身写入 replay_query 审计记录（FR-029）；审计不可用则整体失败。
+      operationId: replayAudit
+      x-required-roles: [auditor]
+      parameters:
+        - name: customerId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: recommendationId
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+          description: 须带时区偏移，缺失按 Asia/Shanghai 解释并在响应中回显
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        '200':
+          description: 回放结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayResponse'
+        '400':
+          $ref: '#/components/responses/InvalidTimeRange'
+        '404':
+          $ref: '#/components/responses/CustomerNotFound'
+        '503':
+          $ref: '#/components/responses/AuditUnavailable'
+  /api/v1/risk-mappings:
+    post:
+      tags: [risk-mappings]
+      summary: 创建映射版本（草稿）
+      description: bands 须覆盖 [0, questionnaireMaxScore] 且区间连续不重叠（FR-008）。
+      operationId: createRiskMapping
+      x-required-roles: [risk_admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRiskMappingRequest'
+      responses:
+        '201':
+          description: 创建成功，状态为 draft
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RiskMappingResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/risk-mappings/{mappingId}/activate:
+    post:
+      tags: [risk-mappings]
+      summary: 激活映射版本
+      description: 激活后同问卷版本的旧 active 版本转为 retired；已生成画像不受影响（FR-009）。
+      operationId: activateRiskMapping
+      x-required-roles: [risk_admin]
+      parameters:
+        - name: mappingId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 激活成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RiskMappingResponse'
+        '404':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/risk-mappings/active:
+    get:
+      tags: [risk-mappings]
+      summary: 查询当前生效映射版本
+      operationId: getActiveRiskMapping
+      x-required-roles: [profile_writer, risk_admin]
+      parameters:
+        - name: questionnaireVersion
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 生效版本；不存在时返回 404 RISK_MAPPING_MISSING
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RiskMappingResponse'
+        '404':
+          description: 无生效版本（FR-008：调用方应据此拒绝测评录入）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    CustomerId:
+      name: customerId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  responses:
+    ValidationError:
+      description: 字段级校验失败
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    DuplicateCustomer:
+      description: 判重指纹命中，返回既有客户标识
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RiskLevelNotAccepted:
+      description: 请求携带外部指定的风险等级
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ProfileVersionConflict:
+      description: 并发更正冲突
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    CustomerNotFound:
+      description: 客户不存在
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InvalidTimeRange:
+      description: 时间区间缺失或起始晚于结束
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    SensitiveLeak:
+      description: 检出不脱敏的敏感内容，写入被拒绝
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    AuditUnavailable:
+      description: 审计写入失败，操作整体失败
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - VALIDATION_ERROR
+            - DUPLICATE_CUSTOMER
+            - RISK_LEVEL_NOT_ACCEPTED
+            - RISK_MAPPING_MISSING
+            - PROFILE_VERSION_CONFLICT
+            - CUSTOMER_NOT_FOUND
+            - INVALID_TIME_RANGE
+            - SENSITIVE_LEAK_DETECTED
+            - AUDIT_UNAVAILABLE
+            - FORBIDDEN
+        message:
+          type: string
+        fields:
+          type: array
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              reason: { type: string }
+        requestId:
+          type: string
+    BasicInfo:
+      type: object
+      required: [name, idCardNumber, phoneNumber]
+      properties:
+        name: { type: string, maxLength: 64 }
+        idCardNumber:
+          type: string
+          description: 明文仅用于当次请求校验与指纹计算，不落库、不回显
+        phoneNumber:
+          type: string
+          pattern: '^1[3-9][0-9]{9}$'
+    Assessment:
+      type: object
+      required: [score, assessedAt, questionnaireVersion]
+      properties:
+        score: { type: number, minimum: 0 }
+        assessedAt: { type: string, format: date-time }
+        questionnaireVersion: { type: string }
+    Preference:
+      type: object
+      required: [termPreference, incomeStability, amountMin, amountMax]
+      properties:
+        termPreference:
+          type: string
+          enum: [short, medium, long, flexible]
+        incomeStability:
+          type: string
+          enum: [stable, moderate, unstable]
+        amountMin: { type: number, minimum: 0 }
+        amountMax: { type: number, minimum: 0 }
+        currency: { type: string, default: CNY }
+    CreateCustomerRequest:
+      type: object
+      required: [basicInfo, assessment, preference]
+      additionalProperties: false
+      properties:
+        basicInfo: { $ref: '#/components/schemas/BasicInfo' }
+        assessment: { $ref: '#/components/schemas/Assessment' }
+        preference: { $ref: '#/components/schemas/Preference' }
+    CreateProfileVersionRequest:
+      type: object
+      required: [preference, changeReason]
+      additionalProperties: false
+      properties:
+        assessment:
+          $ref: '#/components/schemas/Assessment'
+          description: 省略时沿用最近一次测评结果
+        preference: { $ref: '#/components/schemas/Preference' }
+        changeReason: { type: string, minLength: 1, maxLength: 200 }
+    ProfileResponse:
+      type: object
+      required: [customerId, versionNo, riskLevel, allowedRiskLevels, isCurrent]
+      properties:
+        customerId: { type: string, format: uuid }
+        versionNo: { type: integer }
+        name: { type: string }
+        idCardMasked: { type: string, example: '**************1234' }
+        phoneMasked: { type: string, example: '*******1234' }
+        riskLevel: { type: string, enum: [R1, R2, R3, R4, R5] }
+        riskMappingVersionNo: { type: integer }
+        allowedRiskLevels:
+          type: array
+          items: { type: string, enum: [R1, R2, R3, R4, R5] }
+        assessment:
+          type: object
+          properties:
+            score: { type: number }
+            assessedAt: { type: string, format: date-time }
+            questionnaireVersion: { type: string }
+        preference: { $ref: '#/components/schemas/Preference' }
+        changeReason: { type: string, nullable: true }
+        operatorId: { type: string }
+        createdAt: { type: string, format: date-time }
+        isCurrent: { type: boolean }
+    ProfileVersionSummary:
+      type: object
+      required: [versionNo, riskLevel, createdAt, isCurrent]
+      properties:
+        versionNo: { type: integer }
+        riskLevel: { type: string, enum: [R1, R2, R3, R4, R5] }
+        changeReason: { type: string, nullable: true }
+        operatorId: { type: string }
+        createdAt: { type: string, format: date-time }
+        isCurrent: { type: boolean }
+    AuditAck:
+      type: object
+      required: [auditId, occurredAt]
+      properties:
+        auditId: { type: integer }
+        occurredAt: { type: string, format: date-time }
+        correlationId: { type: string, format: uuid }
+    ToolCallRecord:
+      type: object
+      required: [toolName, paramsSummary, paramsMasked, resultSummary, resultMasked, occurredAt]
+      additionalProperties: false
+      properties:
+        toolName: { type: string, maxLength: 120 }
+        paramsSummary: { type: string, maxLength: 512 }
+        paramsMasked: { type: object, additionalProperties: true }
+        resultSummary: { type: string, maxLength: 512 }
+        resultMasked: { type: object, additionalProperties: true }
+        occurredAt: { type: string, format: date-time }
+        customerId: { type: string, format: uuid }
+        recommendationId: { type: string }
+        correlationId: { type: string, format: uuid }
+        outcome: { type: string, enum: [ok, failed], default: ok }
+    ModelOutputRecord:
+      type: object
+      required: [modelName, modelVendor, promptSummary, promptMasked, outputSummary, outputMasked, occurredAt]
+      additionalProperties: false
+      properties:
+        modelName: { type: string }
+        modelVendor: { type: string }
+        promptSummary: { type: string, maxLength: 512 }
+        promptMasked: { type: object, additionalProperties: true }
+        outputSummary: { type: string, maxLength: 512 }
+        outputMasked: { type: object, additionalProperties: true }
+        promptTokens: { type: integer, minimum: 0 }
+        completionTokens: { type: integer, minimum: 0 }
+        occurredAt: { type: string, format: date-time }
+        customerId: { type: string, format: uuid }
+        recommendationId: { type: string }
+        correlationId: { type: string, format: uuid }
+    ReviewRecord:
+      type: object
+      required: [recommendationId, conclusion, reviewedAt]
+      additionalProperties: false
+      properties:
+        recommendationId: { type: string }
+        conclusion: { type: string, enum: [approve, reject, need_more] }
+        comment: { type: string, maxLength: 2000 }
+        reviewedAt: { type: string, format: date-time }
+        customerId: { type: string, format: uuid }
+        correlationId: { type: string, format: uuid }
+    ReplayItem:
+      type: object
+      required: [auditId, recordType, occurredAt, summary, sourceLayer]
+      properties:
+        auditId: { type: integer }
+        recordType:
+          type: string
+          enum: [profile_created, profile_updated, profile_queried, tool_call, model_output, manual_review, replay_query, authz_denied]
+        actorId: { type: string }
+        actorRole: { type: string }
+        customerId: { type: string, format: uuid }
+        recommendationId: { type: string }
+        correlationId: { type: string, format: uuid }
+        summary: { type: string }
+        payloadMasked: { type: object, additionalProperties: true }
+        occurredAt: { type: string, format: date-time }
+        outcome: { type: string, enum: [ok, failed, denied] }
+        sourceLayer: { type: string, enum: [online, archive] }
+    ReplayResponse:
+      type: object
+      required: [items, totalCount, page, pageSize, timeRangeInterpretation]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ReplayItem' }
+        totalCount: { type: integer }
+        page: { type: integer }
+        pageSize: { type: integer }
+        archiveRange:
+          type: object
+          description: 当前条件下归档层记录的时间跨度；无归档记录时字段为空值（FR-038）
+          properties:
+            from: { type: string, format: date-time, nullable: true }
+            to: { type: string, format: date-time, nullable: true }
+        timeRangeInterpretation:
+          type: object
+          description: 回显实际采用的时区与区间，避免调用方误解
+          properties:
+            timezone: { type: string, example: 'Asia/Shanghai' }
+            from: { type: string, format: date-time }
+            to: { type: string, format: date-time }
+    RiskBand:
+      type: object
+      required: [min, max, level]
+      properties:
+        min: { type: number, minimum: 0 }
+        max: { type: number, minimum: 0 }
+        level: { type: string, enum: [R1, R2, R3, R4, R5] }
+    CreateRiskMappingRequest:
+      type: object
+      required: [versionNo, questionnaireVersion, questionnaireMaxScore, bands, effectiveFrom]
+      additionalProperties: false
+      properties:
+        versionNo: { type: integer, minimum: 1 }
+        questionnaireVersion: { type: string }
+        questionnaireMaxScore: { type: number, exclusiveMinimum: 0 }
+        bands:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/RiskBand' }
+        effectiveFrom: { type: string, format: date-time }
+    RiskMappingResponse:
+      type: object
+      required: [id, versionNo, status, questionnaireVersion, bands]
+      properties:
+        id: { type: string, format: uuid }
+        versionNo: { type: integer }
+        status: { type: string, enum: [draft, active, retired] }
+        questionnaireVersion: { type: string }
+        questionnaireMaxScore: { type: number }
+        bands:
+          type: array
+          items: { $ref: '#/components/schemas/RiskBand' }
+        effectiveFrom: { type: string, format: date-time }
+        retiredAt: { type: string, format: date-time, nullable: true }
+        createdBy: { type: string }

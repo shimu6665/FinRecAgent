@@ -1,0 +1,28 @@
+groups:
+  - name: bank-recommend-audit
+    rules:
+      - alert: AuditWriteFailure
+        expr: increase(audit_write_failure_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: bank-recommend
+          component: audit
+        annotations:
+          summary: 审计写入失败，业务操作已按失败关闭处理
+          description: >-
+            5 分钟内出现 {{ $value }} 次审计写入失败。按宪法原则五，相关业务操作已整体失败；
+            请检查关系库与审计表可用性。通知路由（alertmanager）尚未部署，属待补齐项。
+
+      - alert: AuditSensitiveLeak
+        expr: increase(audit_sensitive_leak_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: bank-recommend
+          component: audit
+        annotations:
+          summary: 审计写入前检出明文敏感字段
+          description: >-
+            5 分钟内检出 {{ $value }} 次未脱敏的证件号或手机号，写入已被拒绝。
+            请排查上游工具或模型输出是否直出明文，并补充脱敏规则。
