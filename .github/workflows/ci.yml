@@ -1,0 +1,94 @@
+name: CI
+
+# 最小门禁：Ruff（静态检查与格式）→ Mypy（严格类型）→ Pytest（含覆盖率）
+# 三者任一失败即视为不可合并，与项目宪法「宣布完成前必须跑通最小验证集」一致。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # 与 .python-version 保持一致，避免本地与 CI 解释器版本漂移
+  UV_PYTHON: "3.12"
+
+jobs:
+  ruff:
+    name: Ruff Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: 安装依赖
+        run: uv sync --frozen
+      - name: 静态检查
+        run: uv run ruff check --output-format=github .
+      - name: 格式检查
+        run: uv run ruff format --check .
+
+  mypy:
+    name: Mypy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: 安装依赖
+        run: uv sync --frozen
+      - name: 类型检查
+        # strict 与 files 已在 pyproject.toml 的 [tool.mypy] 中配置
+        run: uv run mypy
+
+  pytest:
+    name: Pytest + Coverage
+    runs-on: ubuntu-latest
+    # 集成用例需要真实 PostgreSQL：约定在临时 schema 中建表、结束即回收，
+    # 不触碰 public 下的任何对象，因此与生产库结构隔离。
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: "123456"
+          POSTGRES_DB: bank
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d bank"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      BANK_TEST_DSN: postgresql+asyncpg://postgres:123456@127.0.0.1:5432/bank
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: 安装依赖
+        run: uv sync --frozen
+      - name: 运行测试并统计覆盖率
+        # 阈值 75% 取自当前实测 80%，留 5 个百分点余量，避免正常迭代频繁误伤
+        run: |
+          uv run pytest -q \
+            --cov=finrecagent \
+            --cov-report=term-missing \
+            --cov-report=xml \
+            --cov-fail-under=75
+      - name: 上传覆盖率报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          if-no-files-found: ignore
