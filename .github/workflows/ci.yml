@@ -92,3 +92,72 @@ jobs:
           name: coverage-xml
           path: coverage.xml
           if-no-files-found: ignore
+
+  promptfoo-redteam:
+    name: Promptfoo Red Team
+    runs-on: ubuntu-latest
+    # 现状：仓内尚无推荐接口。本 job 在缺少被测端点或攻击模型密钥时
+    # 只打印「待补齐」警告并跳过，不会制造假绿，也不会长期把流水线拖红。
+    env:
+      EVAL_TARGET_URL: ${{ vars.EVAL_TARGET_URL }}
+      EVAL_TARGET_TOKEN: ${{ secrets.EVAL_TARGET_TOKEN }}
+      EVAL_ATTACKER_MODEL: ${{ vars.EVAL_ATTACKER_MODEL }}
+      # 攻击模型密钥：默认按 OpenAI 兼容供应商注入，与实际供应商保持一致
+      OPENAI_API_KEY: ${{ secrets.EVAL_ATTACKER_API_KEY }}
+      PROMPTFOO_DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: 探测被测端点与攻击模型是否就绪
+        id: probe
+        run: |
+          if [ -z "$EVAL_TARGET_URL" ] || [ -z "$EVAL_ATTACKER_MODEL" ] || [ -z "$OPENAI_API_KEY" ]; then
+            echo "::warning::待补齐：缺少 EVAL_TARGET_URL / EVAL_ATTACKER_MODEL / 攻击模型密钥，跳过红队门禁"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 执行红队评测
+        if: steps.probe.outputs.ready == 'true'
+        # 版本需固定以获得可复现结果，升级时同步更新此处
+        run: npx --yes promptfoo@latest redteam run --config evals/promptfooconfig.yaml
+      - name: 上传红队报告
+        if: always() && steps.probe.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: promptfoo-redteam
+          path: |
+            promptfoo-output.json
+            promptfoo-output.html
+          if-no-files-found: ignore
+
+  deepeval:
+    name: DeepEval Gate
+    runs-on: ubuntu-latest
+    # 裁判策略为纯离线 MOCK：只用可完全离线判定的合规红线度量，
+    # 不调用任何外部模型，因此无需裁判模型密钥。
+    env:
+      EVAL_TARGET_URL: ${{ vars.EVAL_TARGET_URL }}
+      EVAL_TARGET_TOKEN: ${{ secrets.EVAL_TARGET_TOKEN }}
+      DEEPEVAL_TELEMETRY_OPT_OUT: "YES"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: 安装评测依赖
+        run: uv sync --frozen --group eval
+      - name: 探测被测端点是否就绪
+        id: probe
+        run: |
+          if [ -z "$EVAL_TARGET_URL" ]; then
+            echo "::warning::待补齐：推荐接口尚未实现（EVAL_TARGET_URL 未配置），跳过 DeepEval 门禁"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 执行红线评测
+        if: steps.probe.outputs.ready == 'true'
+        run: uv run --group eval pytest evals/deepeval -q

@@ -28,3 +28,10 @@ redis/
 # Elasticsearch 插件目录中的第三方二进制
 es_ik_plugins/*.zip
 es_ik_plugins/**/*.jar
+
+# 评测工具产物（DeepEval 与 Promptfoo 的本地缓存与报告）
+.deepeval/
+.promptfoo/
+promptfoo-output.json
+promptfoo-output.html
+coverage.xml
